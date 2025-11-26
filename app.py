@@ -1,143 +1,92 @@
 import sys
 import os
-import threading
-from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QTextEdit, QPushButton, QLabel, QFileDialog, QMessageBox,
-    QCheckBox, QLineEdit
-)
-from PySide6.QtCore import Signal, QObject
-from pdf_engine import create_pdf_page, merge_pdfs
+import re
+from pdf_engine import create_pdf_page, merge_pages_into_final_pdf
+from pypdf import PdfReader
 
-# --- Communication object for worker thread ---
-class WorkerSignals(QObject):
-    finished = Signal(str)  # Emits a string message on completion or error
-
-class PdfWorker(QObject):
-    """Worker thread for creating and merging PDFs to keep the UI responsive."""
-    def __init__(self, user_text, model_text, main_pdf_path, show_headings, user_heading, model_heading):
-        super().__init__()
-        self.signals = WorkerSignals()
-        self.user_text = user_text
-        self.model_text = model_text
-        self.main_pdf_path = main_pdf_path
-        self.show_headings = show_headings
-        self.user_heading = user_heading
-        self.model_heading = model_heading
-
-    def run(self):
-        try:
-            temp_page_path = "_temp_page.pdf"
-            
-            success_create = create_pdf_page(
-                self.user_text, self.model_text, temp_page_path,
-                self.show_headings, self.user_heading, self.model_heading
-            )
-            if not success_create:
-                raise RuntimeError("Failed to create the temporary PDF page.")
-
-            success_merge = merge_pdfs(self.main_pdf_path, temp_page_path)
-            if not success_merge:
-                raise RuntimeError("Failed to merge the new page into the main PDF.")
-                
-            self.signals.finished.emit("Success! Page added.")
-        except Exception as e:
-            self.signals.finished.emit(f"Error: {e}")
-
-# --- Main Application Window ---
-class MainWindow(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.setWindowTitle("Conversation Archiver")
-        self.setGeometry(100, 100, 700, 800)
-
-        # --- Central Widget and Layout ---
-        central_widget = QWidget()
-        self.setCentralWidget(central_widget)
-        main_layout = QVBoxLayout(central_widget)
-
-        # --- Options ---
-        self.show_headings_check = QCheckBox("Show Headings")
-        self.show_headings_check.setChecked(True)
-        main_layout.addWidget(self.show_headings_check)
-
-        # --- User Message ---
-        self.user_heading_entry = QLineEdit("User Message")
-        main_layout.addWidget(self.user_heading_entry)
-        self.user_text_box = QTextEdit()
-        main_layout.addWidget(self.user_text_box)
-
-        # --- Model Response ---
-        self.model_heading_entry = QLineEdit("Model Response")
-        main_layout.addWidget(self.model_heading_entry)
-        self.model_text_box = QTextEdit()
-        main_layout.addWidget(self.model_text_box)
-
-        # --- File Chooser ---
-        file_layout = QHBoxLayout()
-        self.pdf_path_label = QLineEdit("No file selected...")
-        self.pdf_path_label.setReadOnly(True)
-        file_layout.addWidget(self.pdf_path_label)
-        choose_file_button = QPushButton("Choose File...")
-        choose_file_button.clicked.connect(self.choose_file)
-        file_layout.addWidget(choose_file_button)
-        main_layout.addLayout(file_layout)
-
-        # --- Bottom Bar ---
-        bottom_layout = QHBoxLayout()
-        self.add_button = QPushButton("Add to PDF")
-        self.add_button.clicked.connect(self.process_and_add_pdf)
-        bottom_layout.addWidget(self.add_button)
-        self.status_label = QLabel("Status: Ready")
-        bottom_layout.addWidget(self.status_label)
-        main_layout.addLayout(bottom_layout)
-
-    def choose_file(self):
-        filepath, _ = QFileDialog.getOpenFileName(self, "Select Your Main PDF File", "", "PDF Files (*.pdf)")
-        if filepath:
-            self.pdf_path_label.setText(filepath)
-
-    def process_and_add_pdf(self):
-        user_text = self.user_text_box.toPlainText().strip()
-        model_text = self.model_text_box.toPlainText().strip()
-        main_pdf_path = self.pdf_path_label.text()
-
-        if not user_text and not model_text:
-            QMessageBox.warning(self, "Warning", "Both text boxes are empty.")
-            return
-        if "No file selected..." in main_pdf_path:
-            QMessageBox.warning(self, "Warning", "Please choose a destination PDF file.")
-            return
-
-        self.add_button.setEnabled(False)
-        self.status_label.setText("Status: Processing...")
-
-        # --- Setup and run worker thread ---
-        self.worker = PdfWorker(
-            user_text, model_text, main_pdf_path,
-            self.show_headings_check.isChecked(),
-            self.user_heading_entry.text().strip(),
-            self.model_heading_entry.text().strip()
-        )
-        self.thread = threading.Thread(target=self.worker.run)
-        self.worker.signals.finished.connect(self.on_processing_finished)
-        self.thread.start()
-
-    def on_processing_finished(self, message):
-        if message.startswith("Error"):
-            QMessageBox.critical(self, "Error", message)
-            self.status_label.setText("Status: Error!")
+def parse_conversation_text(text):
+    """Parses raw text into a list of conversation pairs."""
+    USER_MARKER = "User"
+    MODEL_MARKER = "Model"
+    pairs = []
+    chunks = re.split(f'\\n(?={USER_MARKER}\\n|{MODEL_MARKER}\\n)', text.strip())
+    i = 0
+    while i < len(chunks):
+        chunk = chunks[i].strip()
+        if not chunk:
+            i += 1
+            continue
+        if chunk.startswith(USER_MARKER):
+            user_text = chunk[len(USER_MARKER):].strip()
+            if i + 1 < len(chunks) and chunks[i + 1].strip().startswith(MODEL_MARKER):
+                model_text = chunks[i + 1].strip()[len(MODEL_MARKER):].strip()
+                pairs.append({'user': user_text, 'model': model_text})
+                i += 2
+            else:
+                pairs.append({'user': user_text, 'model': ''})
+                i += 1
+        elif chunk.startswith(MODEL_MARKER):
+            model_text = chunk[len(MODEL_MARKER):].strip()
+            pairs.append({'user': '', 'model': model_text})
+            i += 1
         else:
-            self.status_label.setText(f"Status: {message}")
-            self.user_text_box.clear()
-            self.model_text_box.clear()
-        self.add_button.setEnabled(True)
+            if i == 0 and chunk:
+                 pairs.append({'user': '', 'model': chunk})
+            i += 1
+    return pairs
+
+def extract_text_from_pdf(pdf_path):
+    """Extracts all text from a PDF file."""
+    try:
+        reader = PdfReader(pdf_path)
+        text = ""
+        for page in reader.pages:
+            text += page.extract_text() or ""
+        return text
+    except Exception as e:
+        print(f"Error reading PDF file: {e}")
+        return None
 
 def main():
-    app = QApplication(sys.argv)
-    window = MainWindow()
-    window.show()
-    sys.exit(app.exec())
+    """Main function to run the PDF enhancer CLI."""
+    print("--- PDF Conversation Enhancer ---")
+    input_path = "sample_input.txt"
+    output_path = "enhanced_output.pdf"
+    print(f"\nStarting enhancement process...")
+    print(f"Input file: {input_path}")
+    print(f"Output file: {output_path}")
+    with open(input_path, "r", encoding="utf-8") as f:
+        raw_text = f.read()
+    print("\nSuccessfully extracted text from the PDF.")
+    conversation_pairs = parse_conversation_text(raw_text)
+    if not conversation_pairs:
+        print("Could not find any conversation pairs. Exiting.")
+        return
+    print(f"Found {len(conversation_pairs)} conversation pairs to process.")
+    temp_pdf_paths = []
+    print("\nProcessing conversation pairs and generating PDF pages...")
+    for i, pair in enumerate(conversation_pairs):
+        print(f"  - Processing pair {i + 1} of {len(conversation_pairs)}...")
+        temp_path = f"_temp_page_{i}.pdf"
+        success = create_pdf_page(
+            user_text=pair['user'],
+            model_text=pair['model'],
+            output_path=temp_path,
+            show_headings=True,
+            user_heading="User",
+            model_heading="Model"
+        )
+        if success:
+            temp_pdf_paths.append(temp_path)
+        else:
+            print(f"Warning: Failed to create PDF page for pair {i + 1}. Skipping.")
+    if not temp_pdf_paths:
+        print("\nNo PDF pages were created. Exiting.")
+        return
+    print("\nAll pages have been generated successfully.")
+    print("\nMerging pages into the final PDF...")
+    merge_pages_into_final_pdf(temp_pdf_paths, output_path)
+    print("\nProcess finished.")
 
 if __name__ == "__main__":
     main()
